@@ -1235,3 +1235,584 @@ func TestSendMessage_ResourceExhausted(t *testing.T) {
 		t.Fatalf("SendMessage() returned unexpected error: %v, want %v", err, ErrResourceExhausted)
 	}
 }
+
+func TestConnectionClosePreservesFirstError(t *testing.T) {
+	firstErr := errors.New("first close error")
+	secondErr := errors.New("second close error")
+
+	// callerManagedClient is false with a nil client to verify the nil guard in close.
+	conn := &Connection{
+		closed:   make(chan struct{}),
+		messages: make(chan *acpb.MessageBody),
+	}
+
+	conn.close(firstErr)
+	conn.close(secondErr)
+	conn.Close()
+
+	select {
+	case <-conn.closed:
+	default:
+		t.Fatal("conn.closed channel is still open after conn.close()")
+	}
+
+	if got := conn.getCloseErr(); !errors.Is(got, firstErr) {
+		t.Errorf("conn.getCloseErr() = %v, want %v", got, firstErr)
+	}
+	if _, err := conn.Receive(); !errors.Is(err, firstErr) {
+		t.Errorf("conn.Receive() error = %v, want error wrapping %v", err, firstErr)
+	}
+}
+
+// silenceLogger redirects package logger output through its internal mutex
+// instead of mutating unsynchronized global DebugLogging.
+func silenceLogger(t *testing.T) {
+	t.Helper()
+	origOut := logger.Writer()
+	origFlags := logger.Flags()
+	logger.SetOutput(io.Discard)
+	logger.SetFlags(0)
+	t.Cleanup(func() {
+		logger.SetFlags(origFlags)
+		logger.SetOutput(origOut)
+	})
+}
+
+func waitForChan(ctx context.Context, t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func TestConnectionCloseConcurrent(t *testing.T) {
+	silenceLogger(t)
+
+	const (
+		iterations = 500
+		closers    = 8
+		readers    = 8
+	)
+
+	for iter := 0; iter < iterations; iter++ {
+		// callerManagedClient is false with a nil client to also cover the nil-client guard concurrently.
+		conn := &Connection{
+			closed:   make(chan struct{}),
+			messages: make(chan *acpb.MessageBody),
+		}
+
+		closeErrs := make([]error, closers)
+		for i := 0; i < closers-1; i++ {
+			closeErrs[i] = fmt.Errorf("close error %d", i)
+		}
+		closeErrs[closers-1] = ErrConnectionClosed
+
+		start := make(chan struct{})
+		var readersReady sync.WaitGroup
+		readersReady.Add(readers)
+
+		readerErrs := make([]error, readers)
+		var wg sync.WaitGroup
+		for i := 0; i < readers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				readersReady.Done()
+				<-conn.closed
+				readerErrs[idx] = conn.getCloseErr()
+			}(i)
+		}
+
+		for i := 0; i < closers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				if idx == closers-1 {
+					conn.Close()
+					return
+				}
+				conn.close(closeErrs[idx])
+			}(i)
+		}
+
+		readersReady.Wait()
+		close(start)
+		wg.Wait()
+
+		finalErr := conn.getCloseErr()
+		if finalErr == nil {
+			t.Fatalf("iter %d: conn.getCloseErr() = nil, want non-nil error", iter)
+		}
+		matched := false
+		for _, candidate := range closeErrs {
+			if errors.Is(finalErr, candidate) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("iter %d: conn.getCloseErr() = %v, want one of %v", iter, finalErr, closeErrs)
+		}
+		for i, gotErr := range readerErrs {
+			if gotErr == nil {
+				t.Fatalf("iter %d reader %d: conn.getCloseErr() after <-conn.closed = nil, want %v", iter, i, finalErr)
+			}
+			if !errors.Is(gotErr, finalErr) {
+				t.Errorf("iter %d reader %d: conn.getCloseErr() = %v, want %v", iter, i, gotErr, finalErr)
+			}
+		}
+	}
+}
+
+func TestConnectionCloseOwnedClientConcurrent(t *testing.T) {
+	ctx := t.Context()
+
+	_, cc, err := createTestSrv(t)
+	if err != nil {
+		t.Fatalf("createTestSrv() failed: %v", err)
+	}
+	client, err := NewClient(ctx, false, option.WithGRPCConn(cc))
+	if err != nil {
+		t.Fatalf("NewClient() failed: %v", err)
+	}
+
+	// callerManagedClient defaults to false so close exercises c.client.Close().
+	conn := &Connection{
+		closed: make(chan struct{}),
+		client: client,
+	}
+
+	const closers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < closers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			conn.Close()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := conn.getCloseErr(); !errors.Is(got, ErrConnectionClosed) {
+		t.Errorf("conn.getCloseErr() = %v, want %v", got, ErrConnectionClosed)
+	}
+	checkCtx, checkCancel := context.WithCancel(ctx)
+	defer checkCancel()
+	if _, err := client.StreamAgentMessages(checkCtx); err == nil {
+		t.Errorf("client.StreamAgentMessages() after conn.Close() = nil, want closed-client error")
+	}
+}
+
+// concurrentCloseStream succeeds on the initial RegisterConnection handshake and then
+// synchronizes a subsequent SendMsg returning io.EOF with RecvMsg returning recvErr.
+type concurrentCloseStream struct {
+	grpc.ClientStream
+	sendCount     atomic.Int32
+	recvCount     atomic.Int32
+	sendReadyOnce sync.Once
+	sendReady     chan struct{}
+	recvReadyOnce sync.Once
+	recvReady     chan struct{}
+	release       chan struct{}
+	recvErr       error
+	closeSendOnce sync.Once
+	closeSendDone chan struct{}
+}
+
+func newConcurrentCloseStream(recvErr error) *concurrentCloseStream {
+	return &concurrentCloseStream{
+		sendReady:     make(chan struct{}),
+		recvReady:     make(chan struct{}),
+		release:       make(chan struct{}),
+		recvErr:       recvErr,
+		closeSendDone: make(chan struct{}),
+	}
+}
+
+func (s *concurrentCloseStream) Header() (metadata.MD, error) { return metadata.MD{}, nil }
+
+func (s *concurrentCloseStream) CloseSend() error {
+	s.closeSendOnce.Do(func() {
+		close(s.closeSendDone)
+	})
+	return nil
+}
+
+func (s *concurrentCloseStream) SendMsg(any) error {
+	if s.sendCount.Add(1) == 1 {
+		return nil
+	}
+	s.sendReadyOnce.Do(func() {
+		close(s.sendReady)
+	})
+	<-s.release
+	return io.EOF
+}
+
+func (s *concurrentCloseStream) RecvMsg(any) error {
+	if s.recvCount.Add(1) == 1 {
+		return nil
+	}
+	s.recvReadyOnce.Do(func() {
+		close(s.recvReady)
+	})
+	<-s.release
+	return s.recvErr
+}
+
+func TestStreamSendAndRecvConcurrentClose(t *testing.T) {
+	silenceLogger(t)
+
+	origDefaultAllowVSOCK := DefaultAllowVSOCK
+	DefaultAllowVSOCK = false
+	t.Cleanup(func() {
+		DefaultAllowVSOCK = origDefaultAllowVSOCK
+	})
+
+	metadataInitMx.Lock()
+	metadataInited = false
+	metadataInitMx.Unlock()
+
+	var (
+		mu            sync.Mutex
+		currentStream *concurrentCloseStream
+	)
+	interceptor := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		mu.Lock()
+		st := currentStream
+		mu.Unlock()
+		return st, nil
+	}
+
+	ctx := t.Context()
+
+	_, cc, err := createTestSrv(t, grpc.WithStreamInterceptor(interceptor))
+	if err != nil {
+		t.Fatalf("createTestSrv() failed: %v", err)
+	}
+	client, err := NewClient(ctx, false, option.WithGRPCConn(cc))
+	if err != nil {
+		t.Fatalf("NewClient() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("client.Close() failed: %v", err)
+		}
+	})
+
+	const iterations = 25
+	msg := &acpb.MessageBody{Labels: map[string]string{"key": "value"}, Body: &apb.Any{Value: []byte("test-body")}}
+
+	for iter := 0; iter < iterations; iter++ {
+		func() {
+			wantErr := status.Error(codes.Internal, fmt.Sprintf("stream failed %d", iter))
+			st := newConcurrentCloseStream(wantErr)
+			mu.Lock()
+			currentStream = st
+			mu.Unlock()
+
+			conn, err := NewConnection(ctx, testChannelID, client)
+			if err != nil {
+				t.Fatalf("iter %d: NewConnection() failed: %v", iter, err)
+			}
+			// Keep waitForResponse above the synchronization wait budget so TSAN/CPU contention
+			// cannot trigger ErrMessageTimeout before st.release fires.
+			conn.timeToWaitForResp = 10 * time.Second
+
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(func() {
+					close(st.release)
+				})
+			}
+			defer func() {
+				release()
+				conn.Close()
+			}()
+
+			waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer waitCancel()
+
+			waitForChan(waitCtx, t, st.recvReady, fmt.Sprintf("iter %d: stream.Recv to start", iter))
+
+			sendErrCh := make(chan error, 1)
+			go func() {
+				sendErrCh <- conn.SendMessageNoRetry(msg)
+			}()
+
+			waitForChan(waitCtx, t, st.sendReady, fmt.Sprintf("iter %d: stream.Send to start", iter))
+
+			// Release streamSend (io.EOF) and recv (codes.Internal) simultaneously.
+			release()
+
+			waitForChan(waitCtx, t, conn.closed, fmt.Sprintf("iter %d: conn.closed", iter))
+			waitForChan(waitCtx, t, st.closeSendDone, fmt.Sprintf("iter %d: stream.CloseSend", iter))
+
+			var gotSendErr error
+			select {
+			case gotSendErr = <-sendErrCh:
+			case <-waitCtx.Done():
+				t.Fatalf("iter %d: timed out waiting for SendMessageNoRetry to return", iter)
+			}
+
+			if !errors.Is(gotSendErr, wantErr) {
+				t.Errorf("iter %d: SendMessageNoRetry() error = %v, want error wrapping %v", iter, gotSendErr, wantErr)
+			}
+			if gotCloseErr := conn.getCloseErr(); !errors.Is(gotCloseErr, wantErr) {
+				t.Errorf("iter %d: conn.getCloseErr() = %v, want %v", iter, gotCloseErr, wantErr)
+			}
+		}()
+	}
+}
+
+type fakeAckStream struct {
+	grpc.ClientStream
+	sendErr error
+}
+
+func (s *fakeAckStream) Send(*acpb.StreamAgentMessagesRequest) error { return s.sendErr }
+func (*fakeAckStream) Recv() (*acpb.StreamAgentMessagesResponse, error) {
+	return nil, io.EOF
+}
+func (*fakeAckStream) CloseSend() error { return nil }
+
+func TestSendExitClosesStream(t *testing.T) {
+	conn := &Connection{
+		closed: make(chan struct{}),
+		sends:  make(chan *acpb.StreamAgentMessagesRequest),
+	}
+	streamClosed := make(chan struct{})
+	var streamCloseOnce sync.Once
+	closeStream := func() {
+		streamCloseOnce.Do(func() {
+			close(streamClosed)
+		})
+	}
+	streamSendLock := make(chan struct{}, 1)
+	stream := &fakeAckStream{}
+
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		conn.send(streamClosed, closeStream, streamSendLock, stream)
+	}()
+
+	conn.Close()
+
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer waitCancel()
+	waitForChan(waitCtx, t, sendDone, "send goroutine to exit after conn.Close()")
+	waitForChan(waitCtx, t, streamClosed, "streamClosed after send goroutine exited")
+
+	// send's defer holds streamSendLock permanently; streamSend must still return via <-streamClosed.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- conn.streamSend(&acpb.StreamAgentMessagesRequest{MessageId: "ack"}, streamClosed, closeStream, streamSendLock, stream)
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Errorf("conn.streamSend() after send exit = nil, want non-nil error")
+		}
+	case <-waitCtx.Done():
+		t.Fatalf("conn.streamSend() deadlocked after send exited")
+	}
+}
+
+func TestRecvErrorClosesOldStreamOnReconnect(t *testing.T) {
+	silenceLogger(t)
+
+	origDefaultAllowVSOCK := DefaultAllowVSOCK
+	DefaultAllowVSOCK = false
+	t.Cleanup(func() {
+		DefaultAllowVSOCK = origDefaultAllowVSOCK
+	})
+
+	metadataInitMx.Lock()
+	metadataInited = false
+	metadataInitMx.Unlock()
+
+	firstStream := newConcurrentCloseStream(io.EOF)
+	secondStream := newConcurrentCloseStream(status.Error(codes.Internal, "test teardown"))
+
+	var (
+		firstReleaseOnce  sync.Once
+		secondReleaseOnce sync.Once
+	)
+	releaseFirst := func() {
+		firstReleaseOnce.Do(func() {
+			close(firstStream.release)
+		})
+	}
+	releaseSecond := func() {
+		secondReleaseOnce.Do(func() {
+			close(secondStream.release)
+		})
+	}
+
+	var streamNum atomic.Int32
+	interceptor := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		switch streamNum.Add(1) {
+		case 1:
+			return firstStream, nil
+		case 2:
+			return secondStream, nil
+		default:
+			return nil, status.Error(codes.Internal, "unexpected stream creation")
+		}
+	}
+
+	ctx := t.Context()
+
+	_, cc, err := createTestSrv(t, grpc.WithStreamInterceptor(interceptor))
+	if err != nil {
+		t.Fatalf("createTestSrv() failed: %v", err)
+	}
+	client, err := NewClient(ctx, false, option.WithGRPCConn(cc))
+	if err != nil {
+		t.Fatalf("NewClient() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("client.Close() failed: %v", err)
+		}
+	})
+
+	conn, err := NewConnection(ctx, testChannelID, client)
+	if err != nil {
+		t.Fatalf("NewConnection() failed: %v", err)
+	}
+	defer func() {
+		releaseFirst()
+		releaseSecond()
+		conn.Close()
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer waitCancel()
+
+	waitForChan(waitCtx, t, firstStream.recvReady, "first stream Recv to start")
+
+	// Trigger a reconnectable EOF on the first stream while keeping the connection open.
+	releaseFirst()
+
+	waitForChan(waitCtx, t, secondStream.recvReady, "reconnect to establish second stream")
+	waitForChan(waitCtx, t, firstStream.closeSendDone, "first stream CloseSend after recv error")
+
+	select {
+	case <-conn.closed:
+		t.Fatal("conn.closed closed during reconnect on io.EOF")
+	default:
+	}
+
+	conn.Close()
+	releaseSecond()
+	waitForChan(waitCtx, t, secondStream.closeSendDone, "second stream CloseSend after conn.Close()")
+}
+
+func TestStreamSendEOFClosesStream(t *testing.T) {
+	conn := &Connection{
+		closed: make(chan struct{}),
+	}
+	streamClosed := make(chan struct{})
+	var streamCloseOnce sync.Once
+	closeStream := func() {
+		streamCloseOnce.Do(func() {
+			close(streamClosed)
+		})
+	}
+	streamSendLock := make(chan struct{}, 1)
+	req := &acpb.StreamAgentMessagesRequest{MessageId: "msg-eof"}
+
+	err := conn.streamSend(req, streamClosed, closeStream, streamSendLock, &fakeAckStream{sendErr: io.EOF})
+	if !errors.Is(err, ErrConnectionClosed) {
+		t.Fatalf("conn.streamSend(io.EOF) error = %v, want %v", err, ErrConnectionClosed)
+	}
+	select {
+	case <-streamClosed:
+	default:
+		t.Fatal("streamClosed channel is still open after streamSend received io.EOF")
+	}
+
+	// With streamSendLock unheld, streamSend must still deterministically reject a closed stream.
+	if err := conn.streamSend(req, streamClosed, closeStream, streamSendLock, &fakeAckStream{}); err == nil {
+		t.Errorf("conn.streamSend() with closed stream and unheld lock = nil, want non-nil error")
+	}
+
+	// Hold streamSendLock to also verify the blocking select <-streamClosed short-circuit path.
+	streamSendLock <- struct{}{}
+	defer func() { <-streamSendLock }()
+	if err := conn.streamSend(req, streamClosed, closeStream, streamSendLock, &fakeAckStream{}); err == nil {
+		t.Errorf("conn.streamSend() with closed stream and held lock = nil, want non-nil error")
+	}
+}
+
+func TestAcknowledgeMessageConcurrentClose(t *testing.T) {
+	silenceLogger(t)
+
+	const (
+		iterations = 200
+		workers    = 4
+	)
+
+	for iter := 0; iter < iterations; iter++ {
+		wantErr := fmt.Errorf("connection closed iter %d", iter)
+		conn := &Connection{
+			closed: make(chan struct{}),
+		}
+		streamClosed := make(chan struct{})
+		var streamCloseOnce sync.Once
+		closeStream := func() {
+			streamCloseOnce.Do(func() {
+				close(streamClosed)
+			})
+		}
+		streamSendLock := make(chan struct{}, 1)
+		stream := &fakeAckStream{}
+
+		start := make(chan struct{})
+		workerErrs := make([]error, workers)
+
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				for {
+					if err := conn.acknowledgeMessage("msg-id", streamClosed, closeStream, streamSendLock, stream); err != nil {
+						workerErrs[idx] = err
+						return
+					}
+				}
+			}(i)
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			conn.close(wantErr)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		for i, gotErr := range workerErrs {
+			if !errors.Is(gotErr, wantErr) {
+				t.Errorf("iter %d worker %d: acknowledgeMessage() error = %v, want error wrapping %v", iter, i, gotErr, wantErr)
+			}
+		}
+
+		// Calling acknowledgeMessage after close has completed must also return the wrapped close error.
+		if gotErr := conn.acknowledgeMessage("msg-after-close", streamClosed, closeStream, streamSendLock, stream); !errors.Is(gotErr, wantErr) {
+			t.Errorf("iter %d: acknowledgeMessage() after close error = %v, want error wrapping %v", iter, gotErr, wantErr)
+		}
+	}
+}

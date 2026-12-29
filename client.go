@@ -186,6 +186,7 @@ type Connection struct {
 	callerManagedClient bool
 	// Indicates that the entire connection is closed and will not reopen.
 	closed     chan struct{}
+	closeOnce  sync.Once
 	closeErr   error
 	closeErrMx sync.RWMutex
 	// Indicates that the underlying stream is ready to send.
@@ -239,19 +240,16 @@ func (c *Connection) getCloseErr() error {
 }
 
 func (c *Connection) close(err error) {
-	loggerPrintf("closing connection with err: %v", err)
-	st, _ := status.FromError(err)
-	loggerPrintf("closing connection with status: %+v", st)
-	select {
-	case <-c.closed:
-		return
-	default:
-		close(c.closed)
+	c.closeOnce.Do(func() {
+		loggerPrintf("closing connection with err: %v", err)
+		st, _ := status.FromError(err)
+		loggerPrintf("closing connection with status: %+v", st)
 		c.setCloseErr(err)
-		if !c.callerManagedClient {
+		close(c.closed)
+		if !c.callerManagedClient && c.client != nil {
 			c.client.Close()
 		}
-	}
+	})
 }
 
 func (c *Connection) waitForResponse(key string, channel chan *status.Status) error {
@@ -354,12 +352,22 @@ func (c *Connection) Receive() (*acpb.MessageBody, error) {
 	}
 }
 
-func (c *Connection) streamSend(req *acpb.StreamAgentMessagesRequest, streamClosed, streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) error {
+func (c *Connection) streamSend(req *acpb.StreamAgentMessagesRequest, streamClosed <-chan struct{}, closeStream func(), streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) error {
+	select {
+	case <-streamClosed:
+		return errors.New("stream closed")
+	default:
+	}
 	select {
 	case <-streamClosed:
 		return errors.New("stream closed")
 	case streamSendLock <- struct{}{}:
 		defer func() { <-streamSendLock }()
+	}
+	select {
+	case <-streamClosed:
+		return errors.New("stream closed")
+	default:
 	}
 	if err := stream.Send(req); err != nil {
 		if err != io.EOF && !errors.Is(err, io.EOF) {
@@ -374,18 +382,17 @@ func (c *Connection) streamSend(req *acpb.StreamAgentMessagesRequest, streamClos
 		// the message from being passed on to message handlers, allowing recv to handle the stream
 		// close error.
 		loggerPrintf("Error sending message, stream closed.")
-		select {
-		case <-streamClosed:
-		default:
-			close(streamClosed)
-		}
+		closeStream()
 		return ErrConnectionClosed
 	}
 	return nil
 }
 
-func (c *Connection) send(streamClosed, streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) {
+func (c *Connection) send(streamClosed <-chan struct{}, closeStream func(), streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) {
 	defer func() {
+		// Signal stream teardown before locking streamSendLock permanently so
+		// concurrent streamSend callers (e.g. acknowledgeMessage) unblock.
+		closeStream()
 		// Lock the stream sends so we can close the stream.
 		streamSendLock <- struct{}{}
 		stream.CloseSend()
@@ -393,7 +400,7 @@ func (c *Connection) send(streamClosed, streamSendLock chan struct{}, stream acp
 	for {
 		select {
 		case req := <-c.sends:
-			if err := c.streamSend(req, streamClosed, streamSendLock, stream); err != nil {
+			if err := c.streamSend(req, streamClosed, closeStream, streamSendLock, stream); err != nil {
 				return
 			}
 		case <-c.closed:
@@ -404,16 +411,16 @@ func (c *Connection) send(streamClosed, streamSendLock chan struct{}, stream acp
 	}
 }
 
-func (c *Connection) acknowledgeMessage(messageID string, streamClosed, streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) error {
+func (c *Connection) acknowledgeMessage(messageID string, streamClosed <-chan struct{}, closeStream func(), streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) error {
 	ackReq := &acpb.StreamAgentMessagesRequest{
 		MessageId: messageID,
 		Type:      &acpb.StreamAgentMessagesRequest_MessageResponse{},
 	}
 	select {
 	case <-c.closed:
-		return fmt.Errorf("connection closed with err: %w", c.closeErr)
+		return fmt.Errorf("connection closed with err: %w", c.getCloseErr())
 	default:
-		return c.streamSend(ackReq, streamClosed, streamSendLock, stream)
+		return c.streamSend(ackReq, streamClosed, closeStream, streamSendLock, stream)
 	}
 }
 
@@ -454,17 +461,13 @@ func (c *Connection) readHeaders(stream acpb.AgentCommunication_StreamAgentMessa
 }
 
 // recv keeps receiving and acknowledging new messages.
-func (c *Connection) recv(ctx context.Context, streamClosed, streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) {
+func (c *Connection) recv(ctx context.Context, streamClosed <-chan struct{}, closeStream func(), streamSendLock chan struct{}, stream acpb.AgentCommunication_StreamAgentMessagesClient) {
 	loggerPrintf("Receiving messages")
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
-			select {
-			case <-streamClosed:
-			default:
-				// Causes the send goroutine to exit, c.sends will block.
-				close(streamClosed)
-			}
+			// Causes the send goroutine to exit, c.sends will block.
+			closeStream()
 			select {
 			case <-c.closed:
 				// Connection is closed, return now.
@@ -500,7 +503,7 @@ func (c *Connection) recv(ctx context.Context, streamClosed, streamSendLock chan
 		case *acpb.StreamAgentMessagesResponse_MessageBody:
 			// Acknowledge message first, if this ack fails don't forward the message on to the handling
 			// logic since that indicates a stream disconnect.
-			if err := c.acknowledgeMessage(resp.GetMessageId(), streamClosed, streamSendLock, stream); err != nil {
+			if err := c.acknowledgeMessage(resp.GetMessageId(), streamClosed, closeStream, streamSendLock, stream); err != nil {
 				loggerPrintf("Error acknowledging message %q: %v", resp.GetMessageId(), err)
 				continue
 			}
@@ -626,10 +629,16 @@ func (c *Connection) createStream(ctx context.Context) error {
 
 	// Used to signal that the stream is closed.
 	streamClosed := make(chan struct{})
+	var streamCloseOnce sync.Once
+	closeStream := func() {
+		streamCloseOnce.Do(func() {
+			close(streamClosed)
+		})
+	}
 	// This ensures that only one send is happening at a time.
 	streamSendLock := make(chan struct{}, 1)
-	go c.recv(ctx, streamClosed, streamSendLock, stream)
-	go c.send(streamClosed, streamSendLock, stream)
+	go c.recv(ctx, streamClosed, closeStream, streamSendLock, stream)
+	go c.send(streamClosed, closeStream, streamSendLock, stream)
 
 	go func() {
 		defer cancel()
